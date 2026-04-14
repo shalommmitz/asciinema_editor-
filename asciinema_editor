@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""TUI utility for trimming asciinema cast recordings."""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import json
+import re
+import tempfile
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Iterable, Sequence
+
+
+TYPE_RATE = 8.0
+CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+OSC_RE = re.compile(r"\x1b\].*?(?:\x07|\x1b\\)")
+ESC_RE = re.compile(r"\x1b[@-_][0-?]*[ -/]*[@-~]?")
+
+
+@dataclass(frozen=True)
+class Event:
+    time: float
+    stream: str
+    data: str
+
+    @classmethod
+    def from_json(cls, value: object) -> "Event":
+        if (
+            not isinstance(value, list)
+            or len(value) != 3
+            or not isinstance(value[0], (int, float))
+            or not isinstance(value[1], str)
+            or not isinstance(value[2], str)
+        ):
+            raise ValueError(f"invalid cast event: {value!r}")
+        return cls(float(value[0]), value[1], value[2])
+
+    def to_json(self) -> list[object]:
+        return [round(self.time, 6), self.stream, self.data]
+
+
+@dataclass(frozen=True)
+class Cast:
+    header: dict[str, object]
+    events: list[Event]
+
+
+@dataclass(frozen=True)
+class CommandSegment:
+    prompt_idx: int
+    enter_idx: int
+    next_prompt_idx: int
+    command: str
+    response: str
+
+
+def load_cast(path: Path) -> Cast:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines:
+        raise ValueError(f"{path} is empty")
+
+    header = json.loads(lines[0])
+    if not isinstance(header, dict):
+        raise ValueError("cast header must be a JSON object")
+
+    events = [Event.from_json(json.loads(line)) for line in lines[1:] if line.strip()]
+    return Cast(header=header, events=events)
+
+
+def save_cast(path: Path, cast: Cast) -> None:
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps(cast.header, separators=(",", ":")) + "\n")
+        for event in cast.events:
+            handle.write(json.dumps(event.to_json(), separators=(",", ":")) + "\n")
+
+
+def write_output_with_backup(path: Path, cast: Cast) -> Path:
+    backup_path = path.with_name(f"orig_{path.name}")
+    if backup_path.exists():
+        raise FileExistsError(f"backup already exists: {backup_path}")
+
+    with tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as handle:
+        tmp_path = Path(handle.name)
+        handle.write(json.dumps(cast.header, separators=(",", ":")) + "\n")
+        for event in cast.events:
+            handle.write(json.dumps(event.to_json(), separators=(",", ":")) + "\n")
+
+    path.rename(backup_path)
+    tmp_path.rename(path)
+    return backup_path
+
+
+def visible_text(data: str) -> str:
+    text = OSC_RE.sub("", data)
+    text = CSI_RE.sub("", text)
+    text = ESC_RE.sub("", text)
+    text = text.replace("\x07", "")
+    text = text.replace("\b", "")
+    return text
+
+
+def compact_preview(text: str, limit: int = 90) -> str:
+    preview = re.sub(r"\s+", " ", text).strip()
+    if not preview:
+        return "(no response)"
+    if len(preview) <= limit:
+        return preview
+    return preview[: limit - 3] + "..."
+
+
+def is_prompt_event(event: Event) -> bool:
+    if event.stream != "o":
+        return False
+
+    visible = visible_text(event.data)
+    if "\x1b[?2004h" in event.data and "\r" not in visible and "\n" not in visible:
+        return True
+
+    return bool(re.search(r"(?:[$#%>]) $", visible))
+
+
+def contains_enter(data: str) -> bool:
+    return "\r" in data or "\n" in data
+
+
+def _read_escape(data: str, idx: int) -> int:
+    if data.startswith("\x1b]", idx):
+        bell = data.find("\x07", idx + 2)
+        st = data.find("\x1b\\", idx + 2)
+        candidates = [pos for pos in (bell, st) if pos != -1]
+        if candidates:
+            end = min(candidates)
+            return end + (1 if end == bell else 2)
+        return len(data)
+
+    if data.startswith("\x1b[", idx):
+        pos = idx + 2
+        while pos < len(data):
+            if "@" <= data[pos] <= "~":
+                return pos + 1
+            pos += 1
+        return len(data)
+
+    return min(idx + 2, len(data))
+
+
+def split_typing_output(data: str) -> list[str]:
+    actions: list[str] = []
+    idx = 0
+
+    while idx < len(data):
+        char = data[idx]
+
+        if char in ("\b", "\x7f"):
+            start = idx
+            idx += 1
+            if data.startswith("\x1b[", idx):
+                idx = _read_escape(data, idx)
+            actions.append(data[start:idx])
+            continue
+
+        if char == "\x1b":
+            end = _read_escape(data, idx)
+            actions.append(data[idx:end])
+            idx = end
+            continue
+
+        actions.append(char)
+        idx += 1
+
+    return actions
+
+
+def command_from_typing(events: Iterable[Event]) -> str:
+    buffer: list[str] = []
+
+    for event in events:
+        for action in split_typing_output(event.data):
+            if action.startswith(("\b", "\x7f")):
+                if buffer:
+                    buffer.pop()
+                continue
+
+            text = visible_text(action)
+            for char in text:
+                if char in "\r\n":
+                    return "".join(buffer).strip()
+                if char.isprintable() or char == "\t":
+                    buffer.append(char)
+
+    return "".join(buffer).strip()
+
+
+def find_commands(events: Sequence[Event]) -> list[CommandSegment]:
+    prompt_indices = [idx for idx, event in enumerate(events) if is_prompt_event(event)]
+    commands: list[CommandSegment] = []
+
+    for pos, prompt_idx in enumerate(prompt_indices):
+        next_prompt_idx = prompt_indices[pos + 1] if pos + 1 < len(prompt_indices) else len(events)
+        enter_idx = None
+
+        for idx in range(prompt_idx + 1, next_prompt_idx):
+            if contains_enter(events[idx].data):
+                enter_idx = idx
+                break
+
+        if enter_idx is None:
+            continue
+
+        command = command_from_typing(events[prompt_idx + 1 : enter_idx])
+        response = "".join(visible_text(event.data) for event in events[enter_idx + 1 : next_prompt_idx])
+        if command or response.strip():
+            commands.append(
+                CommandSegment(
+                    prompt_idx=prompt_idx,
+                    enter_idx=enter_idx,
+                    next_prompt_idx=next_prompt_idx,
+                    command=command or "(empty command)",
+                    response=response,
+                )
+            )
+
+    return commands
+
+
+def _typing_action_count(events: Sequence[Event], start_idx: int, end_idx: int) -> int:
+    return sum(len(split_typing_output(event.data)) for event in events[start_idx:end_idx])
+
+
+def shorten_typing_time(cast: Cast, rate: float = TYPE_RATE) -> tuple[Cast, int, float]:
+    commands = find_commands(cast.events)
+    starts = {
+        segment.prompt_idx + 1: segment
+        for segment in commands
+        if segment.enter_idx > segment.prompt_idx + 1
+        and _typing_action_count(cast.events, segment.prompt_idx + 1, segment.enter_idx) > 0
+    }
+
+    new_events: list[Event] = []
+    shifted_seconds = 0.0
+    total_adjustment = 0.0
+    run_count = 0
+    idx = 0
+
+    while idx < len(cast.events):
+        segment = starts.get(idx)
+        if segment is None:
+            event = cast.events[idx]
+            new_events.append(replace(event, time=event.time - shifted_seconds))
+            idx += 1
+            continue
+
+        prompt_time = cast.events[segment.prompt_idx].time - shifted_seconds
+        start_event = cast.events[idx]
+        start_time = start_event.time - shifted_seconds
+        wait_after_prompt = start_event.time - cast.events[segment.prompt_idx].time
+        if wait_after_prompt > 1.0:
+            start_time = prompt_time + 1.0
+        action_index = 0
+
+        for event in cast.events[idx : segment.enter_idx]:
+            for action in split_typing_output(event.data):
+                new_events.append(
+                    Event(
+                        time=start_time + action_index / rate,
+                        stream=event.stream,
+                        data=action,
+                    )
+                )
+                action_index += 1
+
+        new_enter_time = start_time + action_index / rate
+        old_enter_time = cast.events[segment.enter_idx].time - shifted_seconds
+        adjustment = old_enter_time - new_enter_time
+        shifted_seconds += adjustment
+        total_adjustment += adjustment
+        run_count += 1
+        idx = segment.enter_idx
+
+    return Cast(header=cast.header, events=new_events), run_count, total_adjustment
+
+
+def delete_command_segments(cast: Cast, selected_segments: Sequence[CommandSegment]) -> tuple[Cast, int, float]:
+    ranges = sorted((segment.prompt_idx, segment.next_prompt_idx) for segment in selected_segments)
+    range_by_start = {start: end for start, end in ranges}
+    new_events: list[Event] = []
+    shifted_seconds = 0.0
+    total_adjustment = 0.0
+    deleted_count = 0
+    idx = 0
+
+    while idx < len(cast.events):
+        end_idx = range_by_start.get(idx)
+        if end_idx is not None:
+            if end_idx < len(cast.events):
+                adjustment = cast.events[end_idx].time - cast.events[idx].time
+                shifted_seconds += adjustment
+                total_adjustment += adjustment
+            deleted_count += 1
+            idx = end_idx
+            continue
+
+        event = cast.events[idx]
+        new_events.append(replace(event, time=event.time - shifted_seconds))
+        idx += 1
+
+    return Cast(header=cast.header, events=new_events), deleted_count, total_adjustment
+
+
+class Tui:
+    def __init__(self, stdscr: curses.window, path: Path, cast: Cast) -> None:
+        self.stdscr = stdscr
+        self.path = path
+        self.cast = cast
+        self.message = f"Loaded {path}"
+        self.done = False
+
+    def run(self) -> None:
+        curses.curs_set(0)
+        self.stdscr.keypad(True)
+        selected = 0
+        options = ["Shorten typing time", "Delete commands", "Done"]
+
+        while not self.done:
+            key = self._draw_menu(options, selected)
+            if key in (curses.KEY_UP, ord("k")):
+                selected = (selected - 1) % len(options)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                selected = (selected + 1) % len(options)
+            elif key in (10, 13, curses.KEY_ENTER):
+                self._activate_option(selected)
+            elif key in (ord("1"), ord("2"), ord("3")):
+                selected = key - ord("1")
+                self._activate_option(selected)
+            elif key in (ord("q"), 27):
+                self.message = "Use Done to write changes, or Ctrl-C to exit without writing."
+
+    def _activate_option(self, selected: int) -> None:
+        if selected == 0:
+            self._shorten_typing_time()
+        elif selected == 1:
+            self._delete_commands()
+        else:
+            self._write_and_exit()
+
+    def _draw_menu(self, options: Sequence[str], selected: int) -> int:
+        self.stdscr.erase()
+        height, width = self.stdscr.getmaxyx()
+        self._addline(0, 0, "asciinema-utile")
+        self._addline(2, 0, f"Input: {self.path}")
+        self._addline(3, 0, f"Events in memory: {len(self.cast.events)}")
+        self._addline(5, 0, "Choose an action:")
+
+        for idx, option in enumerate(options):
+            marker = ">" if idx == selected else " "
+            attr = curses.A_REVERSE if idx == selected else curses.A_NORMAL
+            self._addline(7 + idx, 2, f"{marker} {idx + 1}. {option}", attr)
+
+        self._addline(height - 3, 0, self.message[: max(0, width - 1)])
+        self._addline(height - 2, 0, "Up/Down, Enter, or 1-3. Ctrl-C exits without writing.")
+        self.stdscr.refresh()
+        return self.stdscr.getch()
+
+    def _shorten_typing_time(self) -> None:
+        self.cast, run_count, adjustment = shorten_typing_time(self.cast)
+        self.message = f"Shortened {run_count} typing run(s); shifted following events by {adjustment:.3f}s total."
+
+    def _delete_commands(self) -> None:
+        commands = find_commands(self.cast.events)
+        if not commands:
+            self.message = "No prompt-command-response pairs found."
+            return
+
+        selected_indices = self._delete_commands_screen(commands)
+        if selected_indices is None:
+            self.message = "Delete commands discarded."
+            return
+        if not selected_indices:
+            self.message = "No command pairs deleted."
+            return
+
+        segments = [commands[idx] for idx in selected_indices]
+        self.cast, deleted_count, adjustment = delete_command_segments(self.cast, segments)
+        self.message = f"Deleted {deleted_count} command pair(s); shifted following events by {adjustment:.3f}s."
+
+    def _delete_commands_screen(self, commands: Sequence[CommandSegment]) -> set[int] | None:
+        deleted: set[int] = set()
+        cursor = 0
+        top = 0
+        command_buffer = ""
+        status = "Move to a pair and press d to delete it."
+
+        while True:
+            visible_indices = [idx for idx in range(len(commands)) if idx not in deleted]
+            if visible_indices and cursor >= len(visible_indices):
+                cursor = len(visible_indices) - 1
+            elif not visible_indices:
+                cursor = 0
+                top = 0
+
+            self.stdscr.erase()
+            height, width = self.stdscr.getmaxyx()
+            list_height = max(1, height - 6)
+
+            self._addline(0, 0, "Delete commands")
+            self._addline(1, 0, "Up/Down: move | d: delete | q: quit unchanged | q!: discard | wq: keep")
+            self._addline(2, 0, status[: max(0, width - 1)])
+
+            if cursor < top:
+                top = cursor
+            elif cursor >= top + list_height:
+                top = cursor - list_height + 1
+
+            if not visible_indices:
+                self._addline(4, 0, "All command pairs are marked for deletion.")
+            else:
+                shown_indices = visible_indices[top : top + list_height]
+                for row, idx in enumerate(shown_indices, start=4):
+                    command = commands[idx]
+                    label = f"{idx + 1}. {command.command} | {compact_preview(command.response)}"
+                    attr = curses.A_REVERSE if visible_indices[cursor] == idx else curses.A_NORMAL
+                    self._addline(row, 0, label[: max(0, width - 1)], attr)
+
+            suffix = f" command: {command_buffer}" if command_buffer else ""
+            self._addline(height - 1, 0, f"{len(deleted)} pending deletion(s){suffix}")
+            self.stdscr.refresh()
+            key = self.stdscr.getch()
+
+            if key in (curses.KEY_UP, ord("k")):
+                command_buffer = ""
+                if visible_indices:
+                    cursor = (cursor - 1) % len(visible_indices)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                command_buffer = ""
+                if visible_indices:
+                    cursor = (cursor + 1) % len(visible_indices)
+            elif key == ord("d"):
+                command_buffer = ""
+                if visible_indices:
+                    deleted_idx = visible_indices[cursor]
+                    deleted.add(deleted_idx)
+                    status = f"Deleted pair {deleted_idx + 1}: {commands[deleted_idx].command}"
+                    if cursor >= len(visible_indices) - 1 and cursor > 0:
+                        cursor -= 1
+                else:
+                    status = "No command pairs left. Use wq to keep or q! to discard."
+            elif key == 27:
+                command_buffer = ""
+                status = "Use q, q!, or wq to leave this screen."
+            elif key in (ord("q"), ord("w"), ord("!")):
+                command_buffer = self._update_delete_command_buffer(command_buffer, chr(key))
+                if command_buffer == "q" and not deleted:
+                    return set()
+                if command_buffer == "q!":
+                    return None
+                if command_buffer == "wq":
+                    return set(deleted)
+                if command_buffer == "q":
+                    status = "Unsaved deletions. Type q! to discard or wq to keep."
+                elif command_buffer == "w":
+                    status = "Type q to keep deletions and return to the main menu."
+                else:
+                    status = f"Unknown command: {command_buffer}"
+                    command_buffer = ""
+            elif key in (10, 13, curses.KEY_ENTER):
+                command_buffer = ""
+                status = "Use d, q, q!, or wq."
+            else:
+                command_buffer = ""
+
+    def _update_delete_command_buffer(self, current: str, char: str) -> str:
+        candidate = current + char
+        if candidate in {"q", "q!", "w", "wq"}:
+            return candidate
+        if char in {"q", "w"}:
+            return char
+        if char == "!":
+            return candidate
+        return ""
+
+    def _write_and_exit(self) -> None:
+        try:
+            backup_path = write_output_with_backup(self.path, self.cast)
+        except Exception as exc:
+            self.message = f"Could not write output: {exc}"
+            return
+
+        self.done = True
+        self.message = f"Wrote {self.path}; original moved to {backup_path}"
+
+    def _addline(self, y: int, x: int, text: str, attr: int = curses.A_NORMAL) -> None:
+        height, width = self.stdscr.getmaxyx()
+        if y < 0 or y >= height or x >= width:
+            return
+        self.stdscr.addstr(y, x, text[: max(0, width - x - 1)], attr)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Edit asciinema cast timing from a TUI.")
+    parser.add_argument("cast_file", type=Path, help="path to an asciinema .cast file")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    path = args.cast_file
+    if not path.exists():
+        raise SystemExit(f"not found: {path}")
+    if not path.is_file():
+        raise SystemExit(f"not a file: {path}")
+
+    cast = load_cast(path)
+
+    def run_tui(stdscr: curses.window) -> None:
+        Tui(stdscr, path, cast).run()
+
+    try:
+        curses.wrapper(run_tui)
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

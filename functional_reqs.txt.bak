@@ -1,0 +1,23 @@
+1. A python script
+2. That uses TUI for all user interactions. Recomenation: use the python lib Textual
+3. The script will get as input the path/name of an anciiema recording file
+4. The script will rename that input as orig_<file_name> and the output will be <file_name>
+5. The user will be presented by the following choices:
+   - Shorten typing time
+   - Delete commands
+   - Done
+6. If the user choose "Shorten typing time", the script will detect all the places in the recording where the user typed text and do the following:
+     - change the typing speed to 8 chars per seconds (constant rate)
+     - Adjust the time-offset of the following command as-if the typing was completed sooner (because of the faster typing)
+     - If the user waited more than 1 seconds after the prompt before starting to type, make this wait exactly one second (and compensate everythign afterwards)
+
+7. If the user choose Detelet commands, the script will do the following:
+   - Detect the sequence PROMPT -- user command -- computer-response
+   - Will display the lists of user command + computer-respnse pairs
+   - The user will then move to the pairs that needs deleting and press "d" to delete
+     The choosen pair will be deleted from the recording
+   - Proceeding items will be "moved forward" to compensate for the time of the removed paires
+   - The user will be able to also choose q (quit if nothing changed), q! (quit and forget the changes) wq (to keep the changes and return to the main menu)
+   - A short "help line" will document the various options
+8. If the user choose "Done", write the output file and exit
+
